@@ -297,6 +297,7 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
+    "loop_draft": _builtin("loop_draft.config", "LoopDraftSpeculatorConfig"),
 }
 
 

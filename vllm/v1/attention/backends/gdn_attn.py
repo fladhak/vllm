@@ -108,6 +108,9 @@ class GDNAttentionMetadata:
     non_spec_query_start_loc: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes + 1,]
     )
+    # Host copy of non_spec_query_start_loc for batches with prefills (decode-only
+    # batches pad the device tensor for CUDA graphs and do not keep this in sync).
+    non_spec_query_start_loc_cpu: torch.Tensor | None = None
 
     spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
     non_spec_state_indices_tensor: torch.Tensor | None = (
@@ -150,6 +153,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         return max_decode_query_len(vllm_config)
 
     reorder_batch_threshold: int = 1
+    # Single-token draft steps update each request's recurrent state in place, so
+    # their metadata (state indices, query layout) does not change between steps.
+    supports_draft_decode_metadata_update = True
 
     def __init__(
         self,
@@ -327,6 +333,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 device=device,
             ),
         )
+
+    def update_draft_decode_metadata(self, metadata: GDNAttentionMetadata) -> None:
+        return None
 
     def build(  # type: ignore[override]
         self,
@@ -707,6 +716,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             aiter_prefill_metadata=aiter_prefill_metadata,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
+            non_spec_query_start_loc_cpu=(
+                non_spec_query_start_loc_cpu if num_prefills > 0 else None
+            ),
             spec_state_indices_tensor=spec_state_indices_tensor,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
             spec_sequence_masks=spec_sequence_masks,

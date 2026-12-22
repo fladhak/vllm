@@ -3089,6 +3089,19 @@ class EngineArgs:
                 "or produce incorrect outputs.",
             )
 
+        if (
+            self.enable_prefix_caching is None
+            and default_prefix_caching
+            and self.speculative_config
+            and getattr(model_config.hf_config, "model_type", None) == "dory2"
+        ):
+            # Dory2.0 speculative decoding supports prefix caching as an explicit opt-in.
+            default_prefix_caching = False
+            logger.info(
+                "Disabling prefix caching by default for Dory2.0 with speculative "
+                "decoding; pass --enable-prefix-caching to enable it."
+            )
+
         if self.enable_prefix_caching is None:
             self.enable_prefix_caching = default_prefix_caching
 

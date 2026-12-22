@@ -60,6 +60,8 @@ class InputProcessor:
         self.validate_logits_processors_params = (
             self._build_logits_processors_params_validator()
         )
+        self.validate_model_request_params = self._build_model_params_validator()
+        self.model_prefix_cache_salt = self._build_model_prefix_cache_salt()
 
         self.generation_config_fields = model_config.try_get_generation_config()
 
@@ -135,6 +137,31 @@ class InputProcessor:
         )
         params.watermarking = watermarking
 
+    def _build_model_params_validator(self) -> Callable[[SamplingParams], None]:
+        """Return the model's own validator for its per-request parameters
+        (``ValidatesRequestParams``). The model class is only imported for models
+        that declare one."""
+        if not self.model_config.validates_request_params:
+            return lambda _: None
+
+        from vllm.model_executor.model_loader import get_model_architecture
+
+        model_cls, _ = get_model_architecture(self.model_config)
+        return partial(model_cls.validate_sampling_params, vllm_config=self.vllm_config)
+
+    def _build_model_prefix_cache_salt(
+        self,
+    ) -> Callable[[SamplingParams], str | None]:
+        """Return the model's prefix-cache salt for a request's model-specific
+        parameters (``ValidatesRequestParams.prefix_cache_salt``)."""
+        if not self.model_config.validates_request_params:
+            return lambda _: None
+
+        from vllm.model_executor.model_loader import get_model_architecture
+
+        model_cls, _ = get_model_architecture(self.model_config)
+        return partial(model_cls.prefix_cache_salt, vllm_config=self.vllm_config)
+
     def _validate_params(
         self,
         params: SamplingParams | PoolingParams,
@@ -184,6 +211,7 @@ class InputProcessor:
                     )
 
             self.validate_logits_processors_params(params)
+            self.validate_model_request_params(params)
 
             if self.model_config.is_diffusion:
                 # Without --diffusion-config the served canvas is unknown here;
@@ -561,7 +589,9 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=decoder_input.get("cache_salt"),
+            cache_salt=self._request_cache_salt(
+                decoder_input.get("cache_salt"), sampling_params
+            ),
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,
@@ -569,6 +599,19 @@ class InputProcessor:
             session_id=session_id,
             kv_hints=kv_hints,
         )
+
+    def _request_cache_salt(
+        self, cache_salt: str | None, sampling_params: SamplingParams | None
+    ) -> str | None:
+        """The request's cache salt, prefixed with the model's salt for its
+        model-specific parameters, so prefixes cached under other parameters are
+        not reused."""
+        if sampling_params is None:
+            return cache_salt
+        model_salt = self.model_prefix_cache_salt(sampling_params)
+        if model_salt is None:
+            return cache_salt
+        return f"{model_salt}:{cache_salt or ''}"
 
     def _validate_prompt_len(
         self,

@@ -2071,6 +2071,10 @@ class ModelConfig:
         return self._model_info.supports_kv_cache_grouping
 
     @property
+    def validates_request_params(self) -> bool:
+        return self._model_info.validates_request_params
+
+    @property
     def has_inner_state(self):
         return self._model_info.has_inner_state
 

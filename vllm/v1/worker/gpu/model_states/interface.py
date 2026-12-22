@@ -14,7 +14,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -143,6 +143,22 @@ class ModelState(ABC):
     ) -> None:
         """Capture the CUDA graphs this state runs inside the model's forward,
         on ``stream``: the model graphs' capture stream."""
+        return None
+
+    def cudagraph_variants(self) -> list[int]:
+        """Model-specific variants of each FULL CUDA graph to capture, e.g. the loop
+        count of a looped model. A graph of variant ``v`` must also serve batches of
+        any smaller variant; dispatch picks the smallest that serves the batch."""
+        return [0]
+
+    def cudagraph_variant(
+        self, scheduler_output: SchedulerOutput, dummy_run: bool = False
+    ) -> int:
+        """The variant the scheduled batch needs (see ``cudagraph_variants``)."""
+        return 0
+
+    def prepare_capture_variant(self, variant: int) -> None:
+        """Called before ``prepare_dummy_inputs`` of a capture for ``variant``."""
         return None
 
     def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:

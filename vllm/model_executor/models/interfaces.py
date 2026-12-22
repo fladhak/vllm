@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
     from vllm.multimodal.registry import _ProcessorFactories
+    from vllm.sampling_params import SamplingParams
     from vllm.sequence import IntermediateTensors
     from vllm.tasks import ScoreType
     from vllm.tokenizers import TokenizerLike
@@ -1191,6 +1192,93 @@ def has_noops(
     model: type[object] | object,
 ) -> TypeIs[type[HasNoOps]] | TypeIs[HasNoOps]:
     return getattr(model, "has_noops", False)
+
+
+@runtime_checkable
+class SupportsLoopDraft(Protocol):
+    """The interface for looped models that draft their own speculative tokens by
+    running fewer loops (``speculative_config.method="loop_draft"``).
+
+    The draft forward shares all weights with the model and runs on its own cache set,
+    which ``add_draft_cache_set`` registers like any drafter's layers.
+    """
+
+    supports_loop_draft: ClassVar[Literal[True]] = True
+
+    def add_draft_cache_set(self, vllm_config: "VllmConfig", draft_loops: int) -> None:
+        """Register the caches of a ``draft_loops``-loop forward."""
+        ...
+
+    def forward_draft(
+        self,
+        input_ids: Tensor | None,
+        positions: Tensor,
+        inputs_embeds: Tensor | None = None,
+    ) -> Tensor:
+        """Hidden states of the ``draft_loops``-loop forward on the draft caches."""
+        ...
+
+
+@overload
+def supports_loop_draft(model: type[object]) -> TypeIs[type[SupportsLoopDraft]]: ...
+
+
+@overload
+def supports_loop_draft(model: object) -> TypeIs[SupportsLoopDraft]: ...
+
+
+def supports_loop_draft(
+    model: type[object] | object,
+) -> TypeIs[type[SupportsLoopDraft]] | TypeIs[SupportsLoopDraft]:
+    return getattr(model, "supports_loop_draft", False)
+
+
+@runtime_checkable
+class ValidatesRequestParams(Protocol):
+    """The interface for models that read model-specific per-request parameters
+    from ``SamplingParams.extra_args`` and validate them before a request is
+    admitted."""
+
+    validates_request_params: ClassVar[Literal[True]] = True
+
+    @classmethod
+    def validate_sampling_params(
+        cls, params: "SamplingParams", vllm_config: "VllmConfig"
+    ) -> None:
+        """Raise ``VLLMValidationError`` if the request's model-specific
+        parameters are invalid for this engine.
+
+        Called by the input processor, so a bad request is rejected (HTTP 400 when
+        serving) instead of reaching the engine. Runs in the frontend process: it
+        must only inspect the parameters and the config.
+        """
+        ...
+
+    @classmethod
+    def prefix_cache_salt(
+        cls, params: "SamplingParams", vllm_config: "VllmConfig"
+    ) -> str | None:
+        """A salt for the request's prefix-cache entries when its model-specific
+        parameters change the cached state (``None``: they do not). The input
+        processor prefixes the request's ``cache_salt`` with it, so prefixes cached
+        under other parameters are not reused. Runs in the frontend process."""
+        return None
+
+
+@overload
+def validates_request_params(
+    model: type[object],
+) -> TypeIs[type[ValidatesRequestParams]]: ...
+
+
+@overload
+def validates_request_params(model: object) -> TypeIs[ValidatesRequestParams]: ...
+
+
+def validates_request_params(
+    model: type[object] | object,
+) -> TypeIs[type[ValidatesRequestParams]] | TypeIs[ValidatesRequestParams]:
+    return getattr(model, "validates_request_params", False)
 
 
 @runtime_checkable

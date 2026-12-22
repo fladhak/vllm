@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -451,7 +451,12 @@ class DraftModelSpeculator(BaseSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
         slot_mappings: torch.Tensor | None = None,
+        block_tables: Sequence[torch.Tensor] | None = None,
+        model_specific_attn_metadata: Any = None,
     ) -> dict[str, Any] | None:
+        """``block_tables``: per KV cache group, in place of the batch's block tables
+        (e.g. to run recurrent groups of a drafter on other state slots).
+        ``model_specific_attn_metadata``: passed to ``build_attn_metadata``."""
         num_reqs_padded = batch_desc.num_reqs or num_reqs
         # A FULL graph replays a captured shape whose padded requests each hold
         # a full query width, so attention must see the padded token count.
@@ -469,9 +474,9 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
         max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
-        block_tables = [
-            x[:num_reqs_padded] for x in self.block_tables.input_block_tables
-        ]
+        if block_tables is None:
+            block_tables = self.block_tables.input_block_tables
+        block_tables = [x[:num_reqs_padded] for x in block_tables]
         if slot_mappings is None:
             slot_mappings = self.block_tables.slot_mappings[:, :num_tokens]
         draft_seq_lens_cpu_upper_bound = torch.zeros(
@@ -517,6 +522,7 @@ class DraftModelSpeculator(BaseSpeculator):
             seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
             positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
+            model_specific_attn_metadata=model_specific_attn_metadata,
         )
         return attn_metadata
 
@@ -722,6 +728,8 @@ class DraftModelSpeculator(BaseSpeculator):
         step: int,
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
+        block_tables: Sequence[torch.Tensor] | None = None,
+        model_specific_attn_metadata: Any = None,
     ) -> dict[str, Any] | None:
         query_start_loc_np = self.arange_np[: num_reqs + 1] * num_query_per_req
         return self._build_attn_metadata(
@@ -732,6 +740,8 @@ class DraftModelSpeculator(BaseSpeculator):
             step=step,
             causal=causal,
             dcp_local_seq_lens=dcp_local_seq_lens,
+            block_tables=block_tables,
+            model_specific_attn_metadata=model_specific_attn_metadata,
         )
 
     def _update_draft_decode_metadata(

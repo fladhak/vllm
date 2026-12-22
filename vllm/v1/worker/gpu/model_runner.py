@@ -483,15 +483,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.req_states, self.is_pooling_model, config_processors
         )
         if self.is_last_pp_rank and not self.is_pooling_model:
-            # Speculative verification uses native top-k/top-p masking even
-            # when target-only sampling can use FlashInfer's fused sampler.
-            if current_platform.is_rocm() or (
-                current_platform.is_cuda() and self.speculative_config is not None
-            ):
-                from vllm.v1.sample.ops.topk_topp_sampler import (
-                    register_top_k_top_p_warmups,
-                )
+            from vllm.v1.sample.ops.topk_topp_sampler import (
+                flashinfer_sampler_supported,
+                register_top_k_top_p_warmups,
+            )
 
+            # Speculative verification uses native top-k/top-p masking even
+            # when target-only sampling can use FlashInfer's fused sampler; so
+            # does sampling without FlashInfer (e.g. VLLM_USE_FLASHINFER_SAMPLER=0).
+            # Without these warm-ups the kernels compile on first use, e.g. when
+            # the first large batch arrives.
+            if current_platform.is_rocm() or (
+                current_platform.is_cuda()
+                and (
+                    self.speculative_config is not None
+                    or not flashinfer_sampler_supported()
+                )
+            ):
                 with self.jit_warmup_registry.activate():
                     register_top_k_top_p_warmups()
 
@@ -805,6 +813,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            model_variants=self.model_state.cudagraph_variants(),
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1898,6 +1907,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            model_variant=self.model_state.cudagraph_variant(
+                scheduler_output, dummy_run
+            ),
         )
 
         if batch_desc.num_tokens == 0:

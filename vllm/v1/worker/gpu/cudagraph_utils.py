@@ -84,6 +84,9 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # Model-specific variant of a FULL graph (ModelState.cudagraph_variants); a graph
+    # of variant v serves batches of variant <= v. None: any variant (PIECEWISE).
+    model_variant: int | None = None
 
 
 def make_cudagraph_stats(
@@ -117,6 +120,7 @@ def _is_compatible(
     num_active_loras: int,
     max_query_len: int | None,
     num_ubatches: int,
+    model_variant: int = 0,
 ) -> bool:
     # desc.uniform_token_count=None (PIECEWISE) can handle any uniform_token_count
     # desc.num_reqs=None means no request padding needed (PIECEWISE)
@@ -136,6 +140,7 @@ def _is_compatible(
         and desc.num_tokens >= num_tokens
         and desc.num_active_loras == num_active_loras
         and desc.num_ubatches == num_ubatches
+        and (desc.model_variant is None or desc.model_variant >= model_variant)
     )
 
 
@@ -158,8 +163,12 @@ class CudaGraphManager:
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        model_variants: list[int] | None = None,
     ):
         self.vllm_config = vllm_config
+        # FULL graphs are captured once per model variant, smallest first so that
+        # dispatch picks the smallest variant that serves a batch.
+        self.model_variants = sorted(model_variants or [0])
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -377,8 +386,19 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     descs_by_mode[mixed_mode].append(ubatch_desc)
 
+        if len(self.model_variants) > 1:
+            for mode, descs in descs_by_mode.items():
+                if mode == CUDAGraphMode.FULL:
+                    descs_by_mode[mode] = [
+                        replace(desc, model_variant=variant)
+                        for desc in descs
+                        for variant in self.model_variants
+                    ]
+
         for mode, descs in descs_by_mode.items():
-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
+            # Largest first; candidates below reverse this, so that for each token
+            # count the smallest model variant is tried first.
+            descs.sort(key=lambda d: (d.num_tokens, d.model_variant or 0), reverse=True)
             self._capture_descs[mode] = descs
 
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
@@ -535,6 +555,7 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        model_variant: int = 0,
     ) -> BatchExecutionDescriptor:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
         effective_loras = self._resolve_effective_loras(num_active_loras)
@@ -549,6 +570,7 @@ class CudaGraphManager:
                     effective_loras,
                     max_query_len,
                     num_ubatches,
+                    model_variant,
                 ):
                     return desc
         return BatchExecutionDescriptor(
@@ -602,6 +624,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        model_variants: list[int] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -611,6 +634,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            model_variants=model_variants,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -685,6 +709,11 @@ class ModelCudaGraphManager(CudaGraphManager):
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:
                 lora_capture_hook(desc.num_active_loras, num_reqs, num_tokens)
+            model_state.prepare_capture_variant(
+                self.model_variants[-1]
+                if desc.model_variant is None
+                else desc.model_variant
+            )
 
             num_tokens_across_dp = (
                 torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")

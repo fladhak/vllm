@@ -58,6 +58,7 @@ from .interfaces import (
     supports_pp,
     supports_replayssm,
     supports_transcription,
+    validates_request_params,
 )
 from .interfaces_base import (
     get_attn_type,
@@ -149,6 +150,7 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.kimi_k3",
         "KimiLinearForCausalLM",
     ),
+    "Dory2ForCausalLM": ("dory2", "Dory2ForCausalLM"),
     "Lfm2ForCausalLM": ("lfm2", "Lfm2ForCausalLM"),
     "Lfm2MoeForCausalLM": ("lfm2_moe", "Lfm2MoeForCausalLM"),
     "LagunaForCausalLM": ("laguna", "LagunaForCausalLM"),
@@ -950,6 +952,7 @@ class _ModelInfo:
     speculator_config_class: str | None
     # Whether a draft model may reuse the target's input embedding under PP.
     may_use_target_embed: bool
+    validates_request_params: bool = False
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -994,6 +997,7 @@ class _ModelInfo:
                 else None
             ),
             may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
+            validates_request_params=validates_request_params(model),
         )
 
 

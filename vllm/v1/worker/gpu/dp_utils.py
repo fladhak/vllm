@@ -60,6 +60,7 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    model_variant: int = 0,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -153,6 +154,7 @@ def sync_cudagraph_and_dp_padding(
                     synced_uniform_token_count,
                     num_active_loras=num_active_loras,
                     num_ubatches=num_ubatches,
+                    model_variant=model_variant,
                 )
                 if 2 * int(num_tokens_across_dp.min()) < ubatch_desc.num_tokens:
                     # If one rank has an empty second microbatch, run without
@@ -214,6 +216,7 @@ def sync_cudagraph_and_dp_padding(
         synced_uniform_token_count,
         num_active_loras=num_active_loras,
         max_query_len=synced_max_query_len,
+        model_variant=model_variant,
     )
 
     # Update num_tokens_across_dp to reflect padded size.
@@ -244,6 +247,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    model_variant: int = 0,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -270,6 +274,8 @@ def dispatch_cg_and_sync_dp(
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
+        model_variant: The batch's model-specific FULL graph variant
+            (ModelState.cudagraph_variant). Per rank, like num_active_loras.
         parallel_config: Only needed for FT coordination and to decide whether
             to microbatch, so callers that do neither can leave it out.
         allow_ubatching: Whether this rank's batch may be split into
@@ -312,6 +318,7 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
+            model_variant=model_variant,
         )
 
     if dp_size == 1:
@@ -350,4 +357,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        model_variant=model_variant,
     )

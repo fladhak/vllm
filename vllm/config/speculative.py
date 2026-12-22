@@ -87,6 +87,7 @@ SpeculativeMethod = Literal[
     "draft_model",
     "suffix",
     "custom_class",
+    "loop_draft",
     EagleModelTypes,
     NgramGPUTypes,
     DSparkModelTypes,
@@ -104,6 +105,9 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 # See `SpeculatorConfig.supported_options`.
 _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
+    "draft_loops",
+    "loop_draft_fuse_drafts",
+    "loop_draft_fuse_seed_metadata",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -690,6 +694,23 @@ class SpeculativeConfig:
                 f"synthetic_acceptance_length must be in [1, {n + 1}], got {length}."
             )
         return SpeculativeConfig._acceptance_length_to_rates(length, n)
+
+    draft_loops: int | None = Field(default=None, ge=1)
+    """For ``method="loop_draft"``: the loop count the (looped) target model drafts
+    with, on its own cache set; must be below the target's loop count. Defaults to
+    1."""
+
+    loop_draft_fuse_drafts: bool | None = None
+    """Fuse loop-draft decode steps into one graph replay when supported.
+    For ``method="loop_draft"``, None enables this automatically for Dory2.
+    False opts out; backend capability and single-draft-token fallbacks remain.
+    Explicit True requires a Dory2 target."""
+
+    loop_draft_fuse_seed_metadata: bool | None = None
+    """Fuse recurrent chain-slot metadata preparation for loop drafting.
+    For ``method="loop_draft"``, None enables this automatically for Dory2.
+    False opts out independently of draft fusion. Explicit True requires Dory2.
+    These options are engine settings, not per-request sampling parameters."""
 
     draft_sample_method: DraftSampleMethod = "greedy"
     """How the draft model samples tokens. 'greedy' always picks the argmax
@@ -1841,8 +1862,16 @@ class SpeculativeConfig:
                 "suffix",
                 "extract_hidden_states",
                 "custom_class",
+                "loop_draft",
             )
             else self.draft_model_config.model
         )
         num_spec_tokens = self.num_speculative_tokens
+        if self.method == "loop_draft":
+            return (
+                f"SpeculativeConfig({method=}, {model=}, {num_spec_tokens=}, "
+                f"loop_draft_fuse_drafts={self.loop_draft_fuse_drafts}, "
+                "loop_draft_fuse_seed_metadata="
+                f"{self.loop_draft_fuse_seed_metadata})"
+            )
         return f"SpeculativeConfig({method=}, {model=}, {num_spec_tokens=})"
