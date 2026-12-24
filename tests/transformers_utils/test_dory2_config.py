@@ -13,7 +13,7 @@ from vllm.transformers_utils.config import get_config
 from vllm.transformers_utils.configs.dory2 import Dory2Config
 
 
-@pytest.mark.parametrize("cache_mode", ["per_loop", "last_loop"])
+@pytest.mark.parametrize("cache_mode", ["per_loop", "last_loop", "hybrid"])
 def test_dory2_native_config_roundtrip_and_hybrid_layout(tmp_path, cache_mode):
     original = Dory2Config(
         architectures=["Dory2ForCausalLM"], recurrent_kv_cache_mode=cache_mode
@@ -51,6 +51,18 @@ def test_dory2_accepts_hf_special_token_types():
         ({"n_recurrent_loops": 0}, "must be positive"),
         ({"n_recurrent_loops": 1.5}, "n_recurrent_loops"),
         ({"recurrent_kv_cache_mode": "last"}, "recurrent_kv_cache_mode"),
+        (
+            {"recurrent_kv_cache_mode": "hybrid", "recurrent_kv_local_window": 0},
+            "recurrent_kv_local_window",
+        ),
+        (
+            {"recurrent_kv_cache_mode": "hybrid", "recurrent_kv_local_window": -16},
+            "recurrent_kv_local_window",
+        ),
+        (
+            {"recurrent_kv_cache_mode": "hybrid", "recurrent_kv_local_window": True},
+            "recurrent_kv_local_window",
+        ),
         ({"n_recurrent_layers": 22}, "partitions"),
         ({"layer_types": []}, "num_hidden_layers"),
         ({"layer_types": ["moe"] * 52}, "Dory2.0 layers"),
