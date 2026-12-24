@@ -31,6 +31,7 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -59,6 +60,15 @@ from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.dory2 import Dory2Config
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+from vllm.utils.torch_utils import (
+    canonicalize_singleton_dim_strides,
+    direct_register_custom_op,
+)
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_groups as default_get_kv_cache_groups,
+    unify_kv_cache_spec_page_size,
+)
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -67,6 +77,7 @@ from vllm.v1.worker.gpu.states import RequestState
 from .interfaces import (
     HasInnerState,
     IsHybrid,
+    SupportsKVCacheGrouping,
     SupportsLoopDraft,
     ValidatesRequestParams,
 )
@@ -339,6 +350,131 @@ def dory2_loop_shared_kv_cache(config: Dory2Config, layer_idx: int) -> bool:
     )
 
 
+def dory2_hybrid_kv_cache(config: Dory2Config, layer_idx: int) -> bool:
+    """Whether layer ``layer_idx`` is a recurrent attention layer using hybrid
+    global (last-loop) + local (per-loop sliding-window) KV caching."""
+    n_in, n_rec = config.n_input_layers, config.n_recurrent_layers
+    return (
+        config.recurrent_kv_cache_mode == "hybrid"
+        and config.n_recurrent_loops > 1
+        and n_in <= layer_idx < n_in + n_rec
+        and config.layer_types[layer_idx] == "full_attention"
+    )
+
+
+_HYBRID_ALIASED_BT_BUFS: dict[str, torch.Tensor] = {}
+
+
+def dory2_hybrid_attention_with_output(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    global_layer_name: str,
+    local_layer_name: str,
+    local_window: int,
+) -> None:
+    """Zero-copy block-table-aliased hybrid global/local attention for earlier
+    recurrent loops of Dory 2.0.
+
+    ``Dory2ForCausalLM.get_kv_cache_groups`` aligns each earlier loop's sliding-window
+    layers to the exact same byte offsets in the shared KV backing allocation as their
+    corresponding last-loop global layers (``local_kv_cache.data_ptr() ==
+    global_kv_cache.data_ptr()``). Because vLLM's ``SlidingWindowManager`` and
+    ``BlockTables.gather_block_tables`` zero out evicted blocks below the local window,
+    ``torch.where(local_bt != 0, local_bt, global_bt)`` splices global (last-loop)
+    history and local (per-loop) tail blocks into one single block table for a single
+    standard FlashAttention pass — zero LSE merge, zero extra kernel launches, and
+    FULL CUDA-graph compatible.
+    """
+    del local_window
+    from vllm.v1.attention.backends.flash_attn import flash_attn_varlen_func
+
+    global_meta, global_layer, global_kv_cache, _ = get_attention_context(
+        global_layer_name
+    )
+    local_meta, local_layer, local_kv_cache, local_slot_mapping = (
+        get_attention_context(local_layer_name)
+    )
+
+    if local_meta is None or global_meta is None:
+        output.fill_(0)
+        return
+
+    if not hasattr(global_layer.impl, "vllm_flash_attn_version"):
+        raise RuntimeError(
+            "Dory2.0 recurrent_kv_cache_mode='hybrid' requires the FlashAttention backend."
+        )
+
+    assert local_kv_cache.data_ptr() == global_kv_cache.data_ptr(), (
+        f"Hybrid block-table aliasing requires matching tensor base pointers: "
+        f"{local_layer_name} ({local_kv_cache.data_ptr()}) != "
+        f"{global_layer_name} ({global_kv_cache.data_ptr()})"
+    )
+
+    if local_slot_mapping is not None:
+        local_layer.impl.do_kv_cache_update(
+            local_layer, key, value, local_kv_cache, local_slot_mapping
+        )
+
+    head_size = global_layer.impl.head_size
+    k_cache, v_cache = global_kv_cache.transpose(1, 2).split(head_size, dim=-1)
+    k_cache = canonicalize_singleton_dim_strides(k_cache)
+    v_cache = canonicalize_singleton_dim_strides(v_cache)
+
+    local_bt = local_meta.block_table
+    global_bt = global_meta.block_table
+    num_reqs, max_blocks = local_bt.shape
+    buf = _HYBRID_ALIASED_BT_BUFS.get(local_layer_name)
+    if buf is None or buf.shape[0] < num_reqs or buf.shape[1] < max_blocks:
+        alloc_rows = max(num_reqs, 512)
+        alloc_cols = max(max_blocks, 0 if buf is None else buf.shape[1])
+        buf = torch.empty(
+            (alloc_rows, alloc_cols), dtype=local_bt.dtype, device=local_bt.device
+        )
+        _HYBRID_ALIASED_BT_BUFS[local_layer_name] = buf
+    bt_view = buf[:num_reqs, :max_blocks]
+    torch.where(local_bt != 0, local_bt, global_bt, out=bt_view)
+
+    num_actual_tokens = global_meta.num_actual_tokens
+    flash_attn_varlen_func(
+        q=query[:num_actual_tokens],
+        k=k_cache,
+        v=v_cache,
+        out=output[:num_actual_tokens],
+        cu_seqlens_q=global_meta.query_start_loc,
+        max_seqlen_q=global_meta.max_query_len,
+        seqused_k=global_meta.seq_lens,
+        max_seqlen_k=global_meta.max_seq_len,
+        softmax_scale=global_layer.impl.scale,
+        causal=True,
+        window_size=[-1, -1],
+        block_table=bt_view,
+        scheduler_metadata=global_meta.scheduler_metadata,
+        fa_version=global_layer.impl.vllm_flash_attn_version,
+    )
+
+
+def dory2_hybrid_attention_with_output_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    global_layer_name: str,
+    local_layer_name: str,
+    local_window: int,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="dory2_hybrid_attention_with_output",
+    op_func=dory2_hybrid_attention_with_output,
+    fake_impl=dory2_hybrid_attention_with_output_fake,
+    mutates_args=["output"],
+)
+
+
 def dory2_num_cache_layers(config: Dory2Config, num_loops: int) -> int:
     """Number of cache layer indices a ``num_loops``-loop cache set uses."""
     return config.num_hidden_layers + (num_loops - 1) * config.n_recurrent_layers
@@ -379,6 +515,7 @@ class Dory2Attention(nn.Module):
         prefix: str,
         cache_prefixes: list[str],
         loop_shared: bool = False,
+        hybrid_local_window: int | None = None,
     ) -> None:
         super().__init__()
         tp_size = get_tensor_model_parallel_world_size()
@@ -409,13 +546,26 @@ class Dory2Attention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         self.cache_config = vllm_config.cache_config
+        self.hybrid_local_window = (
+            hybrid_local_window
+            if hybrid_local_window is not None and len(cache_prefixes) > 1
+            else None
+        )
+        self.global_cache_idx = (
+            len(cache_prefixes) - 1 if self.hybrid_local_window is not None else -1
+        )
         self.attn = nn.ModuleList()
-        for cache_prefix in cache_prefixes:
-            self.add_cache(cache_prefix)
+        for idx, cache_prefix in enumerate(cache_prefixes):
+            sw = (
+                self.hybrid_local_window
+                if self.hybrid_local_window is not None and idx < self.global_cache_idx
+                else None
+            )
+            self.add_cache(cache_prefix, sliding_window=sw)
         # Static (CUDA graphs): each token's keys and values of its last active loop. A
         # buffer, as the compiled loop stages update it in place.
         stash = None
-        if loop_shared:
+        if loop_shared or self.hybrid_local_window is not None:
             stash = torch.zeros(
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 2 * self.kv_size,
@@ -424,7 +574,9 @@ class Dory2Attention(nn.Module):
             )
         self.register_buffer("stash", stash, persistent=False)
 
-    def add_cache(self, cache_prefix: str) -> int:
+    def add_cache(
+        self, cache_prefix: str, sliding_window: int | None = None
+    ) -> int:
         """Add a KV cache (registered as ``{cache_prefix}.attn``); returns its index."""
         self.attn.append(
             Attention(
@@ -433,6 +585,7 @@ class Dory2Attention(nn.Module):
                 scale=1.0 / math.sqrt(self.head_dim),
                 num_kv_heads=self.num_kv_heads,
                 cache_config=self.cache_config,
+                per_layer_sliding_window=sliding_window,
                 prefix=f"{cache_prefix}.attn",
             )
         )
@@ -445,10 +598,33 @@ class Dory2Attention(nn.Module):
         active: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``active``: the tokens whose loop count is not yet reached (needed with a
-        loop-shared cache)."""
+        loop-shared or hybrid KV cache)."""
         qkv, _ = self.qkv_proj(hidden_states)
         q, kv = qkv.split([self.q_size, 2 * self.kv_size], dim=-1)
-        if self.stash is not None:
+        if self.hybrid_local_window is not None and cache_index < self.global_cache_idx:
+            if self.stash is not None and active is not None:
+                stash = self.stash[: kv.shape[0]]
+                kv_stashed = torch.where(active.unsqueeze(-1), kv, stash)
+                stash.copy_(kv_stashed)
+            k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+            q_3d = q.view(-1, self.num_heads, self.head_dim)
+            k_3d = k.view(-1, self.num_kv_heads, self.head_dim)
+            v_3d = v.view(-1, self.num_kv_heads, self.head_dim)
+            attn_out = torch.empty_like(q_3d)
+            torch.ops.vllm.dory2_hybrid_attention_with_output(
+                q_3d,
+                k_3d,
+                v_3d,
+                attn_out,
+                self.attn[self.global_cache_idx].layer_name,
+                self.attn[cache_index].layer_name,
+                self.hybrid_local_window,
+            )
+            output, _ = self.o_proj(attn_out.view(-1, self.q_size))
+            return output
+        if self.stash is not None and (
+            self.hybrid_local_window is None or cache_index == self.global_cache_idx
+        ):
             assert active is not None
             stash = self.stash[: kv.shape[0]]
             kv = torch.where(active.unsqueeze(-1), kv, stash)
@@ -710,6 +886,11 @@ class Dory2DecoderLayer(nn.Module):
                 f"{prefix}.mixer",
                 cache_prefixes,
                 loop_shared=dory2_loop_shared_kv_cache(config, self.layer_idx),
+                hybrid_local_window=(
+                    config.recurrent_kv_local_window
+                    if dory2_hybrid_kv_cache(config, self.layer_idx)
+                    else None
+                ),
             )
         else:
             self.mixer = Dory2MLP(config, f"{prefix}.mixer")
@@ -1262,9 +1443,94 @@ class Dory2ModelState(MambaHybridModelState):
 
 
 class Dory2ForCausalLM(
-    nn.Module, HasInnerState, IsHybrid, SupportsLoopDraft, ValidatesRequestParams
+    nn.Module,
+    HasInnerState,
+    IsHybrid,
+    SupportsKVCacheGrouping,
+    SupportsLoopDraft,
+    ValidatesRequestParams,
 ):
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+    @classmethod
+    def get_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
+        config: Dory2Config = vllm_config.model_config.hf_config
+        if (
+            config.recurrent_kv_cache_mode != "hybrid"
+            or config.n_recurrent_loops <= 1
+            or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        ):
+            return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
+
+        # Unify page sizes across Mamba, FullAttention, and SlidingWindow layers.
+        unified = unify_kv_cache_spec_page_size(dict(kv_cache_spec))
+
+        n_in, n_rec, n_loops = (
+            config.n_input_layers,
+            config.n_recurrent_layers,
+            config.n_recurrent_loops,
+        )
+        rec_attn_layers = [
+            i
+            for i in range(n_in, n_in + n_rec)
+            if config.layer_types[i] == "full_attention"
+        ]
+
+        # Match layer names by their logical cache layer index (prefix-agnostic).
+        by_layer_idx: dict[int, str] = {}
+        for name in unified:
+            if ".layers." in name and name.endswith(".mixer.attn"):
+                by_layer_idx[extract_layer_index(name)] = name
+
+        global_names = [
+            by_layer_idx[i + (n_loops - 1) * n_rec] for i in rec_attn_layers
+        ]
+        local_groups: list[list[str]] = [
+            [by_layer_idx[i + loop * n_rec] for i in rec_attn_layers]
+            for loop in range(n_loops - 1)
+        ]
+        local_name_set = {n for grp in local_groups for n in grp}
+
+        # Group all non-local layers (Mamba + FullAttention + optional draft) with
+        # vLLM's standard planner, then place the global recurrent attention layers
+        # at slots 0..len(rec_attn_layers)-1 so every local loop group overlays the
+        # exact same byte offsets in the shared KV backing allocation.
+        base_spec = {k: v for k, v in unified.items() if k not in local_name_set}
+        base_groups = default_get_kv_cache_groups(vllm_config, base_spec)
+        global_set = set(global_names)
+        aligned_groups: list[KVCacheGroupSpec] = []
+        aligned_found = False
+        for g in base_groups:
+            if global_set.issubset(g.layer_names):
+                reordered = global_names + [
+                    n for n in g.layer_names if n not in global_set
+                ]
+                aligned_groups.append(
+                    KVCacheGroupSpec(
+                        reordered,
+                        g.kv_cache_spec,
+                        role=g.role,
+                        is_eagle_group=g.is_eagle_group,
+                        host_resident=g.host_resident,
+                    )
+                )
+                aligned_found = True
+            else:
+                aligned_groups.append(g)
+        assert aligned_found, (
+            "Failed to locate global recurrent attention layers in a single "
+            "FullAttention KV cache group for hybrid block-table aliasing."
+        )
+
+        for grp_names in local_groups:
+            aligned_groups.append(
+                KVCacheGroupSpec(grp_names, unified[grp_names[0]])
+            )
+        return aligned_groups
 
     @staticmethod
     def get_model_state_cls() -> type[Dory2ModelState]:
@@ -1293,6 +1559,17 @@ class Dory2ForCausalLM(
             )
         if (
             num_loops != config.n_recurrent_loops
+            and config.recurrent_kv_cache_mode == "hybrid"
+        ):
+            raise VLLMValidationError(
+                f"Per-request {parameter} ({num_loops}) != n_recurrent_loops "
+                f"({config.n_recurrent_loops}) is not yet supported with "
+                "recurrent_kv_cache_mode='hybrid'.",
+                parameter=parameter,
+                value=num_loops,
+            )
+        if (
+            num_loops != config.n_recurrent_loops
             and not vllm_config.use_v2_model_runner
         ):
             raise VLLMValidationError(
@@ -1316,6 +1593,15 @@ class Dory2ForCausalLM(
         if vllm_config.cache_config.mamba_cache_mode == "all":
             raise NotImplementedError(
                 "Dory2.0 supports mamba_cache_mode 'none' and 'align', not 'all'."
+            )
+        if (
+            config.recurrent_kv_cache_mode == "hybrid"
+            and config.n_recurrent_loops > 1
+            and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        ):
+            raise ValueError(
+                "Dory2.0 recurrent_kv_cache_mode='hybrid' requires the hybrid KV "
+                "cache manager (cannot be used with disable_hybrid_kv_cache_manager)."
             )
         self.config = config
         self.model = Dory2Model(

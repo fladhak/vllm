@@ -42,7 +42,7 @@ from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
 
 DORY2_LAYER_TYPES = ("linear_attention", "full_attention", "mlp")
-DORY2_RECURRENT_KV_CACHE_MODES = ("per_loop", "last_loop")
+DORY2_RECURRENT_KV_CACHE_MODES = ("per_loop", "last_loop", "hybrid")
 
 
 @strict
@@ -59,6 +59,7 @@ class Dory2Config(PreTrainedConfig):
     n_output_layers: int = 14
     n_recurrent_loops: int = 4
     recurrent_kv_cache_mode: str = "per_loop"
+    recurrent_kv_local_window: int = 2048
     per_tensor_quantization: dict[str, Any] | None = None
     num_attention_heads: int = 24
     num_key_value_heads: int = 8
@@ -127,7 +128,16 @@ class Dory2Config(PreTrainedConfig):
                 "n_recurrent_layers and n_recurrent_loops must be positive"
             )
         if self.recurrent_kv_cache_mode not in DORY2_RECURRENT_KV_CACHE_MODES:
-            raise ValueError("recurrent_kv_cache_mode must be per_loop or last_loop")
+            raise ValueError(
+                "recurrent_kv_cache_mode must be per_loop, last_loop, or hybrid"
+            )
+        if (
+            self.recurrent_kv_cache_mode == "hybrid"
+            and self.recurrent_kv_local_window < 1
+        ):
+            raise ValueError(
+                "recurrent_kv_local_window must be >= 1 when recurrent_kv_cache_mode is hybrid"
+            )
         dimensions = (
             self.hidden_size,
             self.intermediate_size,
